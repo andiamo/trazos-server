@@ -15,6 +15,7 @@
         MAX_TRAZOS
     } from '$lib/andiamo2/parameters';
     import { BUILTIN_BRUSHES, createBrushInstance, DEFAULT_BRUSH_ID } from '$lib/andiamo2/pinceles';
+    import { initBrushes, refreshCommunityBrushes } from '$lib/stores/brushStore';
     import { crearToque, Trazo } from '$lib/andiamo2/trazos';
     import {
         boardActions,
@@ -148,6 +149,12 @@
     function handleSocketConnect() {
         if ($boardFull) return;
         const storedUsername = loadCanvasUsername();
+        clientConnect(storedUsername);
+        initBrushes();
+        $socket?.on('externalMouseEvent', externalMouseEvent);
+        $socket?.on('deleteEvent', deleteHandler);
+        $socket?.on('brushesUpdated', refreshCommunityBrushes);
+        $socket?.on('previousLines', async function(lines) {
         clientConnect(storedUsername, { sinceSeq: lastSeenSeq });
     }
 
@@ -223,6 +230,7 @@
         $socket?.off('deleteEvent', deleteHandler);
         $socket?.off('previousLines', handlePreviousLines);
         window.removeEventListener('keydown', handleKeyDown);
+        $socket?.off?.('brushesUpdated', refreshCommunityBrushes);
         boardActions.set({ closeJoinedStroke: null, deleteLayer: null });
         $p?.remove();
         $socket?.disconnect();
