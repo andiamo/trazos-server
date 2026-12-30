@@ -15,6 +15,7 @@ export const joinedExistingBoard = writable(false);
 export const boardReady = writable(false);
 export const boardJoinEvent = writable(null);
 export const boardFull = writable(null);
+export const boardFeatures = writable(null);
 
 export const initSocket = function(roomId, options = {}){
     if (_io) _io.disconnect();
@@ -23,6 +24,7 @@ export const initSocket = function(roomId, options = {}){
     boardReady.set(false);
     boardJoinEvent.set(null);
     boardFull.set(null);
+    boardFeatures.set(null);
     onlineUsers.set(1);
     onlineUsernames.set([]);
 
@@ -46,6 +48,7 @@ export const initSocket = function(roomId, options = {}){
 
     _io.on('boardSessionInfo', function(data){
         joinedExistingBoard.set(Boolean(data?.joinedExistingBoard));
+        boardFeatures.set(data?.features || null);
         boardReady.set(true);
         applyPresence(data);
     });
@@ -59,6 +62,12 @@ export const initSocket = function(roomId, options = {}){
         onlineUsers.set(0);
         onlineUsernames.set([]);
         _io?.disconnect();
+    });
+
+    _io.on('boardFeaturesUpdated', function(data){
+        if (data?.features) {
+            boardFeatures.set(data.features);
+        }
     });
 
     _io.on('boardUserJoined', function(data){
