@@ -14,6 +14,7 @@ export const onlineUsernames = writable([]);
 export const joinedExistingBoard = writable(false);
 export const boardReady = writable(false);
 export const boardJoinEvent = writable(null);
+export const boardFull = writable(null);
 
 export const initSocket = function(roomId, options = {}){
     if (_io) _io.disconnect();
@@ -21,6 +22,7 @@ export const initSocket = function(roomId, options = {}){
     joinedExistingBoard.set(false);
     boardReady.set(false);
     boardJoinEvent.set(null);
+    boardFull.set(null);
     onlineUsers.set(1);
     onlineUsernames.set([]);
 
@@ -48,6 +50,17 @@ export const initSocket = function(roomId, options = {}){
         applyPresence(data);
     });
 
+    _io.on('boardFull', function(data){
+        boardFull.set({
+            roomId: data?.roomId || roomId,
+            maxClients: Number.isFinite(data?.maxClients) ? data.maxClients : null,
+            onlineUsers: Number.isFinite(data?.onlineUsers) ? data.onlineUsers : null
+        });
+        onlineUsers.set(0);
+        onlineUsernames.set([]);
+        _io?.disconnect();
+    });
+
     _io.on('boardUserJoined', function(data){
         if (Number.isFinite(data?.onlineUsers)) {
             onlineUsers.set(data.onlineUsers);
@@ -67,12 +80,16 @@ export const initSocket = function(roomId, options = {}){
     socket.set(_io);
 };
 
-export const clientConnect = function(username = ''){
+export const clientConnect = function(username = '', options = {}){
+    if (!_io) return;
     var normalized = typeof username === 'string' ? username.trim() : '';
     var con = {
         id: _id,
         username: normalized
     };
+    if (Number.isInteger(options?.sinceSeq) && options.sinceSeq >= 0) {
+        con.sinceSeq = options.sinceSeq;
+    }
     _io.emit("clientConnectionEvent", con);
 };
 

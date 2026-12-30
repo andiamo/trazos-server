@@ -12,6 +12,19 @@ import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:cry
 import { promisify } from 'node:util'
 import { cleanupOldGifFiles, saveGifDataUrl } from './gif-utils.js'
 import { validateBrushCodeStatic } from '../src/lib/andiamo2/customBrushes.js'
+import { createRoomBroadcastBatcher } from './broadcast-batcher.js'
+import { createBoardReplayManager } from './board-replay.js'
+import { createMongoLinesStore } from './mongo-lines-store.js'
+import { createPresenceScheduler } from './presence-scheduler.js'
+import {
+    createEmptyStats,
+    mergeSeededBoardStats,
+    popStaleCompletedStrokes,
+    recordDrawStats,
+    recordLayerDeleteStats,
+    recordResetStats,
+    recordUserDeleteStats
+} from './board-stats.js'
 
 const scrypt = promisify(scryptCallback)
 
@@ -22,7 +35,19 @@ const dbName = process.env.MONGO_DB_NAME || 'mongo_trazos'
 const linesCollectionName = process.env.MONGO_LINES_COLLECTION || 'lines'
 const brushesCollectionName = process.env.MONGO_BRUSHES_COLLECTION || 'brushes'
 const memoryTtlSeconds = Math.max(1, parseNumber(process.env.TRAZOS_MEMORY_TTL_SECONDS, 3 * 60 * 60))
-const replayLimit = Math.max(0, parseNumber(process.env.TRAZOS_MEMORY_REPLAY_LIMIT, 0))
+const replayLimit = Math.max(0, parseNumber(process.env.TRAZOS_MEMORY_REPLAY_LIMIT, 2000))
+const roomMaxClients = Math.max(0, parseNumber(process.env.TRAZOS_ROOM_MAX_CLIENTS, 250))
+const mongoFlushMs = Math.max(0, parseNumber(process.env.TRAZOS_MONGO_FLUSH_MS, 250))
+const mongoBatchMax = Math.max(1, parseNumber(process.env.TRAZOS_MONGO_BATCH_MAX, 200))
+const adminStateIntervalMs = Math.max(100, parseNumber(process.env.TRAZOS_ADMIN_STATE_INTERVAL_MS, 500))
+const presenceDebounceMs = Math.max(0, parseNumber(process.env.TRAZOS_PRESENCE_DEBOUNCE_MS, 150))
+const presenceMaxWaitMs = Math.max(0, parseNumber(process.env.TRAZOS_PRESENCE_MAX_WAIT_MS, 400))
+const activeBoardsCacheTtlMs = Math.max(0, parseNumber(process.env.TRAZOS_ACTIVE_BOARDS_CACHE_MS, 1000))
+const globalConnectionsBroadcast = parseBoolean(process.env.TRAZOS_GLOBAL_CONNECTIONS_BROADCAST, false)
+const replayBufferMaxEvents = Math.max(0, parseNumber(process.env.TRAZOS_REPLAY_BUFFER_MAX, 2000))
+const disconnectEraseGraceMs = Math.max(0, parseNumber(process.env.TRAZOS_DISCONNECT_ERASE_GRACE_MS, 15000))
+const broadcastBatchMs = Math.max(0, parseNumber(process.env.TRAZOS_BROADCAST_BATCH_MS, 25))
+const broadcastBatchMaxSize = Math.max(1, parseNumber(process.env.TRAZOS_BROADCAST_BATCH_MAX, 200))
 const adminSessionTtlSeconds = Number(process.env.ADMIN_SESSION_TTL_SECONDS || 86400)
 const adminCookieName = 'trazos_admin_session'
 const autoEraseDefaultMaxTrazos = 500
@@ -40,11 +65,20 @@ const debugTrazosSocket = parseBoolean(process.env.DEBUG_TRAZOS_SOCKET, false)
 
 const app = express()
 const server = createServer(app)
-const io = new Server(server, {
-    connectionStateRecovery: {
-        maxDisconnectionDuration: 2 * 60 * 1000,
-        skipMiddlewares: true,
-    }
+const io = new Server(server)
+const broadcastBatcher = createRoomBroadcastBatcher({
+    io,
+    intervalMs: broadcastBatchMs,
+    maxBatchSize: broadcastBatchMaxSize
+})
+const boardReplay = createBoardReplayManager({
+    maxEventsPerBoard: replayBufferMaxEvents
+})
+const presenceScheduler = createPresenceScheduler({
+    io,
+    debounceMs: presenceDebounceMs,
+    maxWaitMs: presenceMaxWaitMs,
+    getUsernames: getBoardUsernames
 })
 
 let db = null
@@ -52,6 +86,13 @@ let mongoClient = null
 const boards = new Map()
 const adminSockets = new Set()
 let adminStateTimer = null
+let activeBoardsCache = { json: null, expiresAt: 0 }
+const linesStore = createMongoLinesStore({
+    getCollection: () => (memoryReady() ? db.collection(linesCollectionName) : null),
+    flushIntervalMs: mongoFlushMs,
+    maxBatchSize: mongoBatchMax,
+    defaultReplayLimit: replayLimit
+})
 
 app.use(express.json())
 app.use(express.urlencoded({ extended: false }))
@@ -111,10 +152,22 @@ app.post('/api/gifs/giphy', express.text({ type: '*/*', limit: gifMaxBytes }), a
 
 app.get('/api/boards/active', function(req, res) {
     res.setHeader('Content-Type', 'application/json')
-    res.send(JSON.stringify({
+    const now = Date.now()
+    if (activeBoardsCacheTtlMs > 0 && activeBoardsCache.json && now < activeBoardsCache.expiresAt) {
+        res.send(activeBoardsCache.json)
+        return
+    }
+    const payload = JSON.stringify({
         boards: getActiveBoards(),
-        updatedAt: new Date().toISOString()
-    }))
+        updatedAt: new Date(now).toISOString()
+    })
+    if (activeBoardsCacheTtlMs > 0) {
+        activeBoardsCache = {
+            json: payload,
+            expiresAt: now + activeBoardsCacheTtlMs
+        }
+    }
+    res.send(payload)
 })
 
 app.get('/api/brushes', async function(req, res) {
@@ -425,7 +478,24 @@ function handleBoardConnection(socket) {
     const roomId = String(socket.handshake.query?.room_id || 'default')
     const requestedPrivateBoard = parseBoolean(socket.handshake.query?.private, false)
     const clientId = socket.id
-    const boardExisted = boards.has(roomId)
+    const existingBoard = boards.get(roomId)
+
+    if (roomMaxClients > 0 && existingBoard && existingBoard.sockets.size >= roomMaxClients) {
+        socket.emit('boardFull', {
+            roomId,
+            maxClients: roomMaxClients,
+            onlineUsers: existingBoard.sockets.size
+        })
+        const disconnectTimer = setTimeout(() => {
+            socket.disconnect(true)
+        }, 50)
+        if (typeof disconnectTimer.unref === 'function') {
+            disconnectTimer.unref()
+        }
+        return
+    }
+
+    const boardExisted = Boolean(existingBoard)
     const board = ensureBoard(roomId, requestedPrivateBoard)
     const parsedUa = uap(socket.request.headers['user-agent'])
     const user = {
@@ -449,9 +519,11 @@ function handleBoardConnection(socket) {
     emitBoardPresence(board)
     scheduleAdminState()
 
-    io.emit('connections', {
-        connections: getOnlineUserCount()
-    })
+    if (globalConnectionsBroadcast) {
+        io.emit('connections', {
+            connections: getOnlineUserCount()
+        })
+    }
 
     function setCanvasUsername(rawUsername) {
         const normalizedUsername = normalizeUsername(rawUsername)
@@ -472,22 +544,36 @@ function handleBoardConnection(socket) {
 
     socket.on('clientConnectionEvent', async function(data) {
         user.trazosId = data?.id == null ? null : String(data.id)
+        if (user.trazosId) {
+            cancelPendingDisconnectErase(board, user.trazosId)
+        }
         const normalizedUsername = setCanvasUsername(data?.username)
         emitBoardPresence(board)
         announceBoardJoinIfNeeded(normalizedUsername)
         scheduleAdminState()
 
-        if (memoryReady()) {
-            let replayQuery = db.collection(linesCollectionName)
-                .find({ board: roomId })
-                .project({ _id: 0, data: 1, timestamp: 1 })
-                .sort({ timestamp: 1 })
-
-            if (replayLimit > 0) replayQuery = replayQuery.limit(replayLimit)
-            const boardLines = await replayQuery.toArray()
-            if (boardLines.length) {
-                socket.emit('previousLines', boardLines)
+        const replay = boardReplay.getReplayForClient(board, data?.sinceSeq)
+        if (replay.mode === 'delta') {
+            if (replay.lines.length > 0) {
+                socket.emit('previousLines', replay)
             }
+            return
+        }
+
+        if (memoryReady()) {
+            const boardLines = await linesStore.loadBoardSnapshot(roomId, replayLimit)
+            if (boardLines.length || data?.sinceSeq != null) {
+                socket.emit('previousLines', {
+                    mode: 'snapshot',
+                    lines: boardLines,
+                    currentSeq: board.seq || 0
+                })
+            }
+            return
+        }
+
+        if (replay.lines.length > 0 || data?.sinceSeq != null) {
+            socket.emit('previousLines', replay)
         }
     })
 
@@ -553,51 +639,64 @@ function handleBoardConnection(socket) {
         board.lastEventAt = now
         user.lastEventAt = now
 
-        socket.broadcast.to(roomId).emit('externalMouseEvent', data)
-        debugSocketEvent('broadcast', roomId, clientId, data)
+        const seq = boardReplay.recordDraw(board, data, now)
+        const outboundEvent = { ...data, seq }
+        const broadcastQueued = broadcastBatcher.enqueue(socket, board, outboundEvent)
+        if (broadcastQueued) {
+            debugSocketEvent('broadcast', roomId, clientId, outboundEvent)
+        }
+
+        const pointCount = event === 'DRAGGED_BATCH' && Array.isArray(data?.points)
+            ? data.points.length
+            : 1
+        user.rawEvents += pointCount
+        recordDrawStats(board, {
+            event,
+            layer,
+            trazosId,
+            pointCount,
+            gestureId: data?.gesture_id,
+            timestamp: now
+        })
 
         if (memoryReady()) {
-            try {
-                await db.collection(linesCollectionName).insertOne({
-                    board: roomId,
-                    id: data?.gesture_id,
-                    data,
-                    event,
-                    layer,
-                    trazosId,
-                    socketId: clientId,
-                    user: trazosId || clientId,
-                    timestamp: now
+            linesStore.enqueueInsert({
+                board: roomId,
+                id: data?.gesture_id,
+                data,
+                event,
+                layer,
+                trazosId,
+                socketId: clientId,
+                user: trazosId || clientId,
+                timestamp: now
+            })
+            if (event === 'RELEASED') {
+                pruneBoardIfNeeded(board).catch((err) => {
+                    console.error('Failed to prune board trazos:', err)
                 })
-                if (event === 'RELEASED') await pruneBoardIfNeeded(board)
-            } catch (err) {
-                console.error('Failed to persist board event:', err)
             }
         }
 
-        user.rawEvents++
         scheduleAdminState()
     })
 
     socket.on('deleteEvent', async function(data) {
-        socket.broadcast.to(roomId).emit('deleteEvent', data)
+        broadcastBatcher.flush(board)
+        const seq = boardReplay.recordDelete(board, data, new Date())
+        socket.broadcast.to(roomId).emit('deleteEvent', { ...data, seq })
 
-        if (memoryReady()) {
-            const strokeOwnerId = data?.id == null ? user.trazosId : String(data.id)
-            await db.collection(linesCollectionName).deleteMany({
-                board: roomId,
-                layer: Number(data?.layer || 0),
-                $or: [
-                    { trazosId: strokeOwnerId },
-                    { user: strokeOwnerId },
-                    { 'data.id': strokeOwnerId }
-                ]
-            })
+        const layer = Number(data?.layer || 0)
+        const strokeOwnerId = data?.id == null ? user.trazosId : String(data.id)
+        recordLayerDeleteStats(board, strokeOwnerId, layer)
+
+        if (memoryReady() && strokeOwnerId) {
+            await linesStore.deleteUserLayer(roomId, strokeOwnerId, layer)
         }
         scheduleAdminState()
     })
 
-    socket.on('disconnect', function() {
+    socket.on('disconnect', function(reason) {
         if (chatUser) {
             board.chatUsernames = board.chatUsernames.filter((name) => name !== socket.username)
             socket.broadcast.to(roomId).emit('chat logout', {
@@ -607,29 +706,50 @@ function handleBoardConnection(socket) {
         }
 
         const disconnectedTrazosId = user.trazosId
-        eraseDisconnectedUserTrazos(board, disconnectedTrazosId).catch((error) => {
-            console.error('Failed to erase disconnected user trazos:', error)
-        })
+        if (board.sockets.size > 1) {
+            broadcastBatcher.flush(board)
+        } else {
+            broadcastBatcher.clear(board)
+        }
         clearSocketActiveStrokes(board, clientId)
         board.sockets.delete(clientId)
         board.lastActiveAt = new Date()
         emitBoardPresence(board)
+
         if (board.sockets.size < 1) {
+            clearPendingDisconnectErases(board)
+            presenceScheduler.clear(board)
+            broadcastBatcher.clear(board)
             if (memoryReady()) {
-                db.collection(linesCollectionName).deleteMany({ board: roomId })
+                linesStore.deleteBoard(roomId).catch((error) => {
+                    console.error('Failed to delete empty board lines:', error)
+                })
             }
             boards.delete(roomId)
+            activeBoardsCache.expiresAt = 0
+        } else if (disconnectedTrazosId && !boardHasTrazosId(board, disconnectedTrazosId)) {
+            const isCleanDisconnect = reason === 'client namespace disconnect'
+            if (isCleanDisconnect || disconnectEraseGraceMs <= 0) {
+                eraseDisconnectedUserTrazos(board, disconnectedTrazosId).catch((error) => {
+                    console.error('Failed to erase disconnected user trazos:', error)
+                })
+            } else {
+                scheduleDisconnectErase(board, disconnectedTrazosId)
+            }
         }
 
-        io.emit('user_disconnected', {
-            connections: getOnlineUserCount()
-        })
+        if (globalConnectionsBroadcast) {
+            io.emit('user_disconnected', {
+                connections: getOnlineUserCount()
+            })
+        }
         scheduleAdminState()
     })
 }
 
 function ensureBoard(boardId, isPrivate = false) {
     if (!boards.has(boardId)) {
+        activeBoardsCache.expiresAt = 0
         const now = new Date()
         boards.set(boardId, {
             id: boardId,
@@ -639,6 +759,21 @@ function ensureBoard(boardId, isPrivate = false) {
             lastEventAt: null,
             sockets: new Map(),
             activeStrokes: new Map(),
+            activeStrokesBySocket: new Map(),
+            pendingBroadcasts: [],
+            broadcastTimer: null,
+            presenceTimer: null,
+            presenceFirstScheduledAt: null,
+            pendingDisconnectErases: new Map(),
+            seq: 0,
+            evictedBeforeSeq: 0,
+            lastResetSeq: 0,
+            replayBuffer: [],
+            stats: createEmptyStats(),
+            userStatsByTrazosId: new Map(),
+            completedStrokesFifo: [],
+            statsSeeded: !memoryReady(),
+            fifoSeeded: !memoryReady(),
             chatUsernames: [],
             features: defaultBoardFeatures()
         })
@@ -705,11 +840,7 @@ function getBoardUsernames(board) {
 }
 
 function emitBoardPresence(board) {
-    io.to(board.id).emit('boardPresence', {
-        roomId: board.id,
-        onlineUsers: board.sockets.size,
-        users: getBoardUsernames(board)
-    })
+    presenceScheduler.schedule(board)
 }
 
 function emitBoardSessionInfo(socket, board, boardExisted) {
@@ -718,22 +849,72 @@ function emitBoardSessionInfo(socket, board, boardExisted) {
         onlineUsers: board.sockets.size,
         joinedExistingBoard: boardExisted,
         isPrivate: board.isPrivate,
-        users: getBoardUsernames(board)
+        users: getBoardUsernames(board),
+        currentSeq: board.seq || 0
     })
+}
+
+function boardHasTrazosId(board, trazosId) {
+    if (!board || !trazosId) return false
+    for (const user of board.sockets.values()) {
+        if (user.trazosId === trazosId) return true
+    }
+    return false
+}
+
+function cancelPendingDisconnectErase(board, trazosId) {
+    if (!board?.pendingDisconnectErases || !trazosId) return
+    const timer = board.pendingDisconnectErases.get(trazosId)
+    if (timer) {
+        clearTimeout(timer)
+        board.pendingDisconnectErases.delete(trazosId)
+    }
+}
+
+function clearPendingDisconnectErases(board) {
+    if (!board?.pendingDisconnectErases) return
+    for (const timer of board.pendingDisconnectErases.values()) {
+        clearTimeout(timer)
+    }
+    board.pendingDisconnectErases.clear()
+}
+
+function scheduleDisconnectErase(board, trazosId) {
+    cancelPendingDisconnectErase(board, trazosId)
+    const timer = setTimeout(() => {
+        board.pendingDisconnectErases.delete(trazosId)
+        if (boards.get(board.id) !== board) return
+        if (boardHasTrazosId(board, trazosId)) return
+        eraseDisconnectedUserTrazos(board, trazosId).catch((error) => {
+            console.error('Failed to erase disconnected user trazos:', error)
+        })
+    }, disconnectEraseGraceMs)
+    if (typeof timer.unref === 'function') {
+        timer.unref()
+    }
+    board.pendingDisconnectErases.set(trazosId, timer)
 }
 
 function trackActiveStroke(board, event, trazosId, layer, socketId) {
     if (!trazosId) return
     const key = `${socketId}:${trazosId}:${layer}`
     if (event === 'PRESS') {
-        board.activeStrokes.set(key, { socketId, trazosId, layer })
+        if (!board.activeStrokes.has(key)) {
+            board.activeStrokes.set(key, { socketId, trazosId, layer })
+            board.activeStrokesBySocket.set(socketId, (board.activeStrokesBySocket.get(socketId) || 0) + 1)
+        }
     }
     if (event === 'RELEASED') {
-        board.activeStrokes.delete(key)
+        if (board.activeStrokes.delete(key)) {
+            const nextCount = (board.activeStrokesBySocket.get(socketId) || 1) - 1
+            if (nextCount > 0) board.activeStrokesBySocket.set(socketId, nextCount)
+            else board.activeStrokesBySocket.delete(socketId)
+        }
     }
 }
 
 function clearSocketActiveStrokes(board, socketId) {
+    board.activeStrokesBySocket?.delete(socketId)
     for (const [key, stroke] of board.activeStrokes.entries()) {
         if (stroke.socketId === socketId) {
             board.activeStrokes.delete(key)
@@ -744,38 +925,59 @@ function clearSocketActiveStrokes(board, socketId) {
 async function eraseDisconnectedUserTrazos(board, trazosId) {
     if (!board || !trazosId) return 0
 
-    emitDeleteForUser(board.id, trazosId)
+    emitDeleteForUser(board, trazosId)
+    recordUserDeleteStats(board, trazosId)
 
     for (const [key, stroke] of board.activeStrokes.entries()) {
-        if (stroke.trazosId === trazosId) board.activeStrokes.delete(key)
+        if (stroke.trazosId === trazosId) {
+            board.activeStrokes.delete(key)
+            const nextCount = (board.activeStrokesBySocket.get(stroke.socketId) || 1) - 1
+            if (nextCount > 0) board.activeStrokesBySocket.set(stroke.socketId, nextCount)
+            else board.activeStrokesBySocket.delete(stroke.socketId)
+        }
     }
 
     if (!memoryReady()) return 0
 
-    const result = await db.collection(linesCollectionName).deleteMany({
-        board: board.id,
-        $or: [
-            { trazosId },
-            { user: trazosId },
-            { 'data.id': trazosId }
-        ]
-    })
+    return linesStore.deleteUser(board.id, trazosId)
+}
 
-    return result.deletedCount
+async function seedUnseededBoardStats(onlineBoards) {
+    if (!memoryReady()) return
+    const unseeded = onlineBoards.filter((board) => !board.statsSeeded)
+    if (unseeded.length === 0) return
+
+    const oldestCreatedAt = unseeded.reduce(
+        (min, b) => (b.createdAt < min ? b.createdAt : min),
+        unseeded[0].createdAt
+    )
+    const boardIds = unseeded.map((b) => b.id)
+    const seeded = await loadLineStats(boardIds, oldestCreatedAt)
+
+    for (const board of unseeded) {
+        const boardSeed = seeded.boards.get(board.id) || null
+        const userSeeds = []
+        const prefix = `${board.id}:`
+        for (const [key, userStats] of seeded.users.entries()) {
+            if (key.startsWith(prefix)) {
+                userSeeds.push({ trazosId: key.slice(prefix.length), stats: userStats })
+            }
+        }
+        mergeSeededBoardStats(board, boardSeed, userSeeds)
+        board.statsSeeded = true
+    }
 }
 
 async function buildAdminState() {
     const onlineBoards = Array.from(boards.values()).filter((board) => board.sockets.size > 0)
-    const boardIds = onlineBoards.map((board) => board.id)
-    const stats = await loadLineStats(boardIds)
+    await seedUnseededBoardStats(onlineBoards)
 
     const boardStates = onlineBoards.map((board) => {
-        const boardStats = stats.boards.get(board.id) || emptyStats()
+        const boardStats = board.stats || createEmptyStats()
         const users = Array.from(board.sockets.values()).map((user) => {
             const trazosId = user.trazosId || ''
-            const userStats = stats.users.get(`${board.id}:${trazosId}`) || emptyStats()
-            const activeStroke = Array.from(board.activeStrokes.values())
-                .some((stroke) => stroke.socketId === user.socketId)
+            const userStats = (trazosId && board.userStatsByTrazosId?.get(trazosId)) || createEmptyStats()
+            const activeStroke = (board.activeStrokesBySocket?.get(user.socketId) || 0) > 0
 
             return {
                 displayName: user.username || user.trazosId || user.socketId,
@@ -828,15 +1030,20 @@ async function buildAdminState() {
     }
 }
 
-async function loadLineStats(boardIds) {
+async function loadLineStats(boardIds, beforeDate = null) {
     const result = {
         boards: new Map(),
         users: new Map()
     }
     if (!db || boardIds.length < 1) return result
 
+    const matchStage = { board: { $in: boardIds } }
+    if (beforeDate) {
+        matchStage.timestamp = { $lt: beforeDate }
+    }
+
     const rows = await db.collection(linesCollectionName).aggregate([
-        { $match: { board: { $in: boardIds } } },
+        { $match: matchStage },
         {
             $project: {
                 board: 1,
@@ -917,11 +1124,14 @@ function addLayerStats(stats, layer, raw, completed, lastEventAt) {
 }
 
 function scheduleAdminState() {
-    if (adminStateTimer) return
+    if (adminSockets.size < 1 || adminStateTimer) return
     adminStateTimer = setTimeout(async () => {
         adminStateTimer = null
         await emitAdminState()
-    }, 100)
+    }, adminStateIntervalMs)
+    if (typeof adminStateTimer.unref === 'function') {
+        adminStateTimer.unref()
+    }
 }
 
 async function emitAdminState() {
@@ -944,36 +1154,80 @@ function emitAdminBrushesUpdated() {
 
 async function eraseBoard(board) {
     if (!db) throw new Error('mongo_unavailable')
-    const pairs = await getAffectedPairs({ board })
-    const result = await db.collection(linesCollectionName).deleteMany({ board })
-    emitDeletePairs(board, pairs)
+    await linesStore.flush()
     const boardState = boards.get(board)
-    if (boardState) boardState.activeStrokes.clear()
+    let resetSeq = null
+    if (boardState) {
+        broadcastBatcher.clear(boardState)
+        resetSeq = boardReplay.recordBoardReset(boardState)
+        recordResetStats(boardState)
+        boardState.activeStrokes.clear()
+        boardState.activeStrokesBySocket?.clear()
+    }
+    const pairs = await getAffectedPairs({ board })
+    const deleted = await linesStore.deleteBoard(board)
+    emitDeletePairs(board, pairs, resetSeq)
     scheduleAdminState()
-    return result.deletedCount
+    return deleted
 }
 
 async function eraseUser(board, trazosId) {
     if (!db) throw new Error('mongo_unavailable')
+    await linesStore.flush()
     const pairs = await getAffectedPairs({ board }, trazosId)
-    const result = await db.collection(linesCollectionName).deleteMany({
-        board,
-        $or: [
-            { trazosId },
-            { user: trazosId },
-            { 'data.id': trazosId }
-        ]
-    })
-    emitDeletePairs(board, pairs)
-
+    const deleted = await linesStore.deleteUser(board, trazosId)
     const boardState = boards.get(board)
+    const seq = boardState ? boardReplay.recordDelete(boardState, { id: trazosId }) : null
+    emitDeletePairs(board, pairs, seq)
+
     if (boardState) {
+        recordUserDeleteStats(boardState, trazosId)
         for (const [key, stroke] of boardState.activeStrokes.entries()) {
-            if (stroke.trazosId === trazosId) boardState.activeStrokes.delete(key)
+            if (stroke.trazosId === trazosId) {
+                boardState.activeStrokes.delete(key)
+                const nextCount = (boardState.activeStrokesBySocket.get(stroke.socketId) || 1) - 1
+                if (nextCount > 0) boardState.activeStrokesBySocket.set(stroke.socketId, nextCount)
+                else boardState.activeStrokesBySocket.delete(stroke.socketId)
+            }
         }
     }
     scheduleAdminState()
-    return result.deletedCount
+    return deleted
+}
+
+async function seedCompletedStrokesFifo(board) {
+    if (!memoryReady() || board.fifoSeeded) return
+    await linesStore.flush()
+    const historicalRows = await db.collection(linesCollectionName)
+        .find({
+            board: board.id,
+            event: 'RELEASED',
+            timestamp: { $lt: board.createdAt }
+        })
+        .project({
+            _id: 0,
+            id: 1,
+            layer: 1,
+            trazosId: 1,
+            'data.gesture_id': 1,
+            'data.layer': 1,
+            'data.id': 1
+        })
+        .sort({ timestamp: 1 })
+        .toArray()
+
+    const preExisting = []
+    for (const row of historicalRows) {
+        const gestureId = row.id || row.data?.gesture_id
+        if (!gestureId) continue
+        preExisting.push({
+            gestureId: String(gestureId),
+            layer: Number(row.layer ?? row.data?.layer ?? 0),
+            ownerId: String(row.trazosId ?? row.data?.id ?? '')
+        })
+    }
+    board.completedStrokesFifo = [...preExisting, ...board.completedStrokesFifo]
+    board.fifoSeeded = true
 }
 
 async function pruneBoardIfNeeded(board) {
@@ -982,50 +1236,24 @@ async function pruneBoardIfNeeded(board) {
     const maxTrazos = Number(board.features.autoEraseOldTrazos.maxTrazos)
     if (!Number.isInteger(maxTrazos) || maxTrazos < 1) return 0
 
-    const rows = await db.collection(linesCollectionName).aggregate([
-        {
-            $match: {
-                board: board.id,
-                event: 'RELEASED'
-            }
-        },
-        {
-            $project: {
-                gestureId: { $ifNull: ['$id', '$data.gesture_id'] },
-                layer: { $ifNull: ['$layer', '$data.layer'] },
-                ownerId: { $ifNull: ['$trazosId', '$data.id'] },
-                timestamp: 1
-            }
-        },
-        {
-            $match: {
-                gestureId: { $nin: [null, ''] }
-            }
-        },
-        { $sort: { timestamp: -1 } },
-        { $skip: maxTrazos }
-    ]).toArray()
+    await seedCompletedStrokesFifo(board)
+    const stale = popStaleCompletedStrokes(board, maxTrazos)
+    if (stale.length < 1) return 0
 
-    if (rows.length < 1) return 0
+    const staleGestureIds = stale.map((row) => row.gestureId)
+    const deleted = await linesStore.deleteByGestureIds(board.id, staleGestureIds)
 
-    const staleGestureIds = rows.map((row) => row.gestureId)
-    const result = await db.collection(linesCollectionName).deleteMany({
-        board: board.id,
-        $or: [
-            { id: { $in: staleGestureIds } },
-            { 'data.gesture_id': { $in: staleGestureIds } }
-        ]
-    })
-
-    for (const row of rows) {
-        io.to(board.id).emit('deleteEvent', {
+    for (const row of stale) {
+        const deletePayload = {
             layer: Number(row.layer || 0),
             id: String(row.ownerId || ''),
             gesture_id: String(row.gestureId)
-        })
+        }
+        const seq = boardReplay.recordDelete(board, deletePayload)
+        io.to(board.id).emit('deleteEvent', { ...deletePayload, seq })
     }
 
-    return result.deletedCount
+    return deleted
 }
 
 async function getAffectedPairs(match, trazosId = null) {
@@ -1057,17 +1285,19 @@ async function getAffectedPairs(match, trazosId = null) {
         }))
 }
 
-function emitDeletePairs(board, pairs) {
+function emitDeletePairs(board, pairs, seq = null) {
     for (const pair of pairs) {
-        io.to(board).emit('deleteEvent', pair)
+        io.to(board).emit('deleteEvent', seq == null ? pair : { ...pair, seq })
     }
 }
 
 function emitDeleteForUser(board, trazosId) {
+    const seq = boardReplay.recordDelete(board, { id: trazosId })
     for (let layer = 0; layer < boardLayerCount; layer++) {
-        io.to(board).emit('deleteEvent', {
+        io.to(board.id).emit('deleteEvent', {
             layer,
-            id: trazosId
+            id: trazosId,
+            seq
         })
     }
 }
@@ -1199,6 +1429,12 @@ async function initDB() {
     })
     await ensureIndex(db.collection(linesCollectionName), { board: 1, timestamp: 1 }, {
         name: 'board_timestamp_idx'
+    })
+    await ensureIndex(db.collection(linesCollectionName), { board: 1, id: 1 }, {
+        name: 'board_id_idx'
+    })
+    await ensureIndex(db.collection(linesCollectionName), { board: 1, event: 1, timestamp: -1 }, {
+        name: 'board_event_timestamp_idx'
     })
     await ensureIndex(db.collection(linesCollectionName), { board: 1, user: 1, layer: 1 }, {
         name: 'board_user_layer_idx'

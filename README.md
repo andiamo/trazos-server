@@ -17,6 +17,7 @@ Trazos.club traslada a la web la mecánica de dibujo en vivo de **Andiamo**: mú
   * [`server/index.js`](./server/index.js): servidor **Express + Socket.IO** que sirve la aplicación compilada de SvelteKit (`./build/handler.js`), retransmite eventos de dibujo en vivo (`externalMouseEvent`, `deleteEvent`), gestiona salas públicas/privadas (`/api/boards/active`), procesa GIFs (`/files`, `/api/gifs/giphy`), persiste trazos temporales en MongoDB para reproducir el historial a quienes entran tarde (`previousLines`) y expone el panel `/admin`.
 
 > Para la arquitectura del **Brush Studio**, generador de prompts IA, sandbox seguro y moderación en `/admin`, consultá [`docs/BRUSH_STUDIO_Y_IA.md`](./docs/BRUSH_STUDIO_Y_IA.md).
+> Para el detalle técnico de la migración del motor de dibujo al modelo de pinceles y secuencias de **Andiamo 2**, consultá [`docs/MIGRACION_ANDIAMO2.md`](./docs/MIGRACION_ANDIAMO2.md).
 
 ---
 
