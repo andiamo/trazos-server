@@ -149,12 +149,6 @@
     function handleSocketConnect() {
         if ($boardFull) return;
         const storedUsername = loadCanvasUsername();
-        clientConnect(storedUsername);
-        initBrushes();
-        $socket?.on('externalMouseEvent', externalMouseEvent);
-        $socket?.on('deleteEvent', deleteHandler);
-        $socket?.on('brushesUpdated', refreshCommunityBrushes);
-        $socket?.on('previousLines', async function(lines) {
         clientConnect(storedUsername, { sinceSeq: lastSeenSeq });
     }
 
@@ -202,11 +196,13 @@
     }
 
     onMount(() => {
+        initBrushes();
         $socket?.on('connect', handleSocketConnect);
         $socket?.on('boardSessionInfo', handleBoardSessionInfo);
         $socket?.on('externalMouseEvent', externalMouseEvent);
         $socket?.on('externalMouseBatch', externalMouseBatch);
         $socket?.on('deleteEvent', deleteHandler);
+        $socket?.on('brushesUpdated', refreshCommunityBrushes);
         $socket?.on('previousLines', handlePreviousLines);
 
         if ($socket?.connected) {
@@ -228,9 +224,9 @@
         $socket?.off('externalMouseEvent', externalMouseEvent);
         $socket?.off('externalMouseBatch', externalMouseBatch);
         $socket?.off('deleteEvent', deleteHandler);
+        $socket?.off('brushesUpdated', refreshCommunityBrushes);
         $socket?.off('previousLines', handlePreviousLines);
         window.removeEventListener('keydown', handleKeyDown);
-        $socket?.off?.('brushesUpdated', refreshCommunityBrushes);
         boardActions.set({ closeJoinedStroke: null, deleteLayer: null });
         $p?.remove();
         $socket?.disconnect();
